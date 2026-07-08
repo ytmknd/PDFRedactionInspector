@@ -15,6 +15,12 @@ PDFRedactionInspector is a browser-only web app for detecting potentially unsafe
 
 ## Usage
 
+Use the GitHub Pages version:
+
+```text
+https://ytmknd.github.io/PDFRedactionInspector/
+```
+
 Open `index.html` in a modern browser, then select or drag and drop a PDF file. Inspection starts automatically after the file is selected.
 
 The app can also be served from any static file server:
@@ -55,4 +61,4 @@ For sensitive documents, use a PDF editor that permanently removes redacted cont
 
 ## License
 
-No project license has been specified yet.
+MIT License. See `LICENSE`.

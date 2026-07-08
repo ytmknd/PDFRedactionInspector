@@ -1,0 +1,148 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PDFRedactionInspector</title>
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <header class="app-header">
+    <div>
+      <h1>PDFRedactionInspector</h1>
+      <p>PDF内の黒塗りオブジェクトと、その下に残った抽出可能テキストの重なりを検査します。</p>
+    </div>
+    <div class="status-pill" id="engineStatus">PDFエンジン読込中</div>
+  </header>
+
+  <main class="app-shell">
+    <section class="upload-panel" aria-labelledby="uploadTitle">
+      <div>
+        <h2 id="uploadTitle">PDFを検査</h2>
+        <p>ファイルはブラウザ内で解析され、サーバーには送信されません。</p>
+      </div>
+
+      <label class="drop-zone" id="dropZone">
+        <input id="fileInput" type="file" accept="application/pdf,.pdf">
+        <span class="drop-title">PDFを選択、またはここにドロップ</span>
+        <span class="drop-meta">黒塗り矩形、黒塗りパス、黒塗り注釈とテキストの重なりを検出します。</span>
+      </label>
+
+      <div class="controls">
+        <label class="control">
+          <span>重なり判定</span>
+          <input id="overlapThreshold" type="range" min="5" max="80" value="20">
+          <output id="overlapValue">20%</output>
+        </label>
+        <label class="control">
+          <span>黒判定</span>
+          <input id="darknessThreshold" type="range" min="10" max="110" value="55">
+          <output id="darknessValue">55</output>
+        </label>
+      </div>
+
+      <div class="actions">
+        <button id="inspectButton" type="button" disabled>検査を開始</button>
+        <button id="clearButton" type="button" class="secondary" disabled>クリア</button>
+        <button id="exportButton" type="button" class="secondary" disabled>JSON出力</button>
+      </div>
+
+      <div class="progress-wrap" aria-live="polite">
+        <div class="progress-label" id="progressLabel">PDFを選択してください。</div>
+        <div class="progress-track">
+          <div class="progress-bar" id="progressBar"></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="summary-panel" aria-labelledby="summaryTitle">
+      <h2 id="summaryTitle">検査結果</h2>
+      <div class="summary-grid">
+        <div class="metric">
+          <span class="metric-value" id="pageCount">0</span>
+          <span class="metric-label">ページ</span>
+        </div>
+        <div class="metric warning">
+          <span class="metric-value" id="findingCount">0</span>
+          <span class="metric-label">警告</span>
+        </div>
+        <div class="metric">
+          <span class="metric-value" id="objectCount">0</span>
+          <span class="metric-label">黒塗り候補</span>
+        </div>
+      </div>
+      <p class="result-message" id="resultMessage">
+        黒塗りされたPDFを読み込むと、ページ番号・座標・該当テキストをここに表示します。
+      </p>
+    </section>
+
+    <section class="findings-section" aria-labelledby="findingsTitle">
+      <div class="section-title">
+        <h2 id="findingsTitle">警告一覧</h2>
+        <span id="fileNameLabel">未選択</span>
+      </div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ページ</th>
+              <th>位置</th>
+              <th>重なり</th>
+              <th>抽出可能テキスト</th>
+              <th>種別</th>
+            </tr>
+          </thead>
+          <tbody id="findingsBody">
+            <tr>
+              <td colspan="5" class="empty-cell">まだ検査結果はありません。</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </section>
+
+    <section class="preview-section" aria-labelledby="previewTitle">
+      <div class="section-title">
+        <h2 id="previewTitle">ページプレビュー</h2>
+        <span>橙: 黒塗り候補 / 赤: 下に残ったテキスト</span>
+      </div>
+      <div class="preview-toolbar">
+        <div class="pager-controls" aria-label="ページ切り替え">
+          <button id="prevPageButton" type="button" class="secondary" disabled>戻る</button>
+          <span id="previewPageIndicator">ページ 0 / 0</span>
+          <button id="nextPageButton" type="button" class="secondary" disabled>進む</button>
+        </div>
+        <label class="zoom-control">
+          <span>ズーム</span>
+          <button id="zoomOutButton" type="button" class="secondary zoom-button" disabled>縮小</button>
+          <input id="previewZoom" type="range" min="75" max="300" step="5" value="135" disabled>
+          <button id="zoomInButton" type="button" class="secondary zoom-button" disabled>拡大</button>
+          <output id="previewZoomValue">135%</output>
+        </label>
+      </div>
+      <div id="previewList" class="preview-list">
+        <div class="empty-preview">警告が検出されたページをここに表示します。</div>
+      </div>
+    </section>
+  </main>
+
+  <template id="previewTemplate">
+    <article class="page-preview">
+      <div class="page-preview-header">
+        <h3></h3>
+        <span></span>
+      </div>
+      <div class="canvas-wrap">
+        <div class="page-surface">
+          <canvas></canvas>
+          <div class="text-layer"></div>
+          <div class="overlay"></div>
+        </div>
+      </div>
+    </article>
+  </template>
+
+  <script src="./vendor/pdfjs/pdf.min.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

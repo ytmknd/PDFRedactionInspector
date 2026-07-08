@@ -39,6 +39,19 @@
           <input id="darknessThreshold" type="range" min="10" max="110" value="55">
           <output id="darknessValue">55</output>
         </label>
+        <label class="control checkbox-control">
+          <span>OCR画像解析</span>
+          <input id="ocrEnabled" type="checkbox" checked>
+        </label>
+        <label class="control">
+          <span>OCR言語</span>
+          <input id="ocrLanguage" type="text" value="jpn+eng" spellcheck="false">
+        </label>
+        <label class="control">
+          <span>OCR感度</span>
+          <input id="ocrSensitivity" type="range" min="20" max="95" value="95">
+          <output id="ocrSensitivityValue">95</output>
+        </label>
       </div>
 
       <div class="actions">
@@ -104,7 +117,7 @@
     <section class="preview-section" aria-labelledby="previewTitle">
       <div class="section-title">
         <h2 id="previewTitle">ページプレビュー</h2>
-        <span>橙: 黒塗り候補 / 赤: 下に残ったテキスト</span>
+        <span>橙: 黒塗り候補 / 青: OCR画像透け疑い / 赤: 検出テキスト</span>
       </div>
       <div class="preview-toolbar">
         <div class="pager-controls" aria-label="ページ切り替え">
@@ -143,6 +156,7 @@
   </template>
 
   <script src="./vendor/pdfjs/pdf.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
   <script src="./app.js"></script>
 </body>
 </html>

@@ -11,6 +11,10 @@ pdfjsLib.GlobalWorkerOptions.workerSrc =
   "./vendor/pdfjs/pdf.worker.min.js";
 
 const OPS = pdfjsLib.OPS;
+const OCR_RENDER_SCALE = 2;
+const OCR_MAX_CANDIDATES_PER_PAGE = 24;
+const OCR_MIN_CONFIDENCE = 22;
+const OCR_MIN_TEXT_LENGTH = 2;
 
 const elements = {
   engineStatus: document.getElementById("engineStatus"),
@@ -23,6 +27,10 @@ const elements = {
   overlapValue: document.getElementById("overlapValue"),
   darknessThreshold: document.getElementById("darknessThreshold"),
   darknessValue: document.getElementById("darknessValue"),
+  ocrEnabled: document.getElementById("ocrEnabled"),
+  ocrLanguage: document.getElementById("ocrLanguage"),
+  ocrSensitivity: document.getElementById("ocrSensitivity"),
+  ocrSensitivityValue: document.getElementById("ocrSensitivityValue"),
   progressLabel: document.getElementById("progressLabel"),
   progressBar: document.getElementById("progressBar"),
   pageCount: document.getElementById("pageCount"),
@@ -63,6 +71,14 @@ elements.overlapThreshold.addEventListener("input", () => {
 
 elements.darknessThreshold.addEventListener("input", () => {
   elements.darknessValue.textContent = elements.darknessThreshold.value;
+});
+
+elements.ocrEnabled.checked = true;
+elements.ocrSensitivity.value = elements.ocrSensitivity.max;
+elements.ocrSensitivityValue.textContent = elements.ocrSensitivity.value;
+
+elements.ocrSensitivity.addEventListener("input", () => {
+  elements.ocrSensitivityValue.textContent = elements.ocrSensitivity.value;
 });
 
 elements.prevPageButton.addEventListener("click", () => {
@@ -170,6 +186,9 @@ function resetApp() {
   elements.inspectButton.disabled = true;
   elements.clearButton.disabled = true;
   elements.exportButton.disabled = true;
+  elements.ocrEnabled.checked = true;
+  elements.ocrSensitivity.value = elements.ocrSensitivity.max;
+  elements.ocrSensitivityValue.textContent = elements.ocrSensitivity.value;
   elements.engineStatus.textContent = "PDFエンジン準備完了";
   elements.engineStatus.classList.remove("error");
   elements.engineStatus.classList.add("ready");
@@ -228,6 +247,7 @@ function resetPreviewControls() {
 }
 
 async function inspectPdf(file, runId = inspectionRunId) {
+  let ocrWorker = null;
   elements.inspectButton.disabled = true;
   elements.exportButton.disabled = true;
   elements.engineStatus.textContent = "検査中";
@@ -236,6 +256,7 @@ async function inspectPdf(file, runId = inspectionRunId) {
 
   const data = await file.arrayBuffer();
   if (runId !== inspectionRunId) {
+    await terminateOcrWorker(ocrWorker);
     return;
   }
   const pdf = await pdfjsLib.getDocument({
@@ -246,6 +267,27 @@ async function inspectPdf(file, runId = inspectionRunId) {
   }).promise;
   const overlapThreshold = Number(elements.overlapThreshold.value) / 100;
   const darknessThreshold = Number(elements.darknessThreshold.value);
+  const ocrEnabled = Boolean(elements.ocrEnabled.checked);
+  const ocrLanguage = normalizeOcrLanguage(elements.ocrLanguage.value);
+  const ocrSensitivity = Number(elements.ocrSensitivity.value);
+  let ocrStatus = ocrEnabled ? "enabled" : "disabled";
+  let ocrError = null;
+
+  if (ocrEnabled) {
+    if (!isOcrRuntimeAvailable()) {
+      ocrStatus = "unavailable";
+      ocrError = "Tesseract.js was not loaded.";
+    } else {
+      try {
+        setProgress("OCRエンジンを準備しています。", 6);
+        ocrWorker = await createOcrWorker(ocrLanguage);
+      } catch (error) {
+        console.warn(error);
+        ocrStatus = "unavailable";
+        ocrError = error.message || String(error);
+      }
+    }
+  }
 
   const report = {
     appName: "PDFRedactionInspector",
@@ -254,15 +296,27 @@ async function inspectPdf(file, runId = inspectionRunId) {
     settings: {
       overlapThreshold,
       darknessThreshold,
+      ocrEnabled,
+      ocrLanguage,
+      ocrSensitivity,
+    },
+    ocr: {
+      enabled: ocrEnabled,
+      status: ocrStatus,
+      language: ocrLanguage,
+      sensitivity: ocrSensitivity,
+      error: ocrError,
     },
     pageCount: pdf.numPages,
     blackObjectCount: 0,
+    ocrCandidateCount: 0,
     findings: [],
     pages: [],
   };
 
   for (let pageNumber = 1; pageNumber <= pdf.numPages; pageNumber += 1) {
     if (runId !== inspectionRunId) {
+      await terminateOcrWorker(ocrWorker);
       return;
     }
     setProgress(`ページ ${pageNumber} / ${pdf.numPages} を解析しています。`, 8 + (pageNumber / pdf.numPages) * 72);
@@ -270,19 +324,26 @@ async function inspectPdf(file, runId = inspectionRunId) {
     const pageResult = await inspectPage(page, pageNumber, {
       overlapThreshold,
       darknessThreshold,
+      ocrEnabled: Boolean(ocrWorker),
+      ocrLanguage,
+      ocrSensitivity,
+      ocrWorker,
     });
     report.blackObjectCount += pageResult.blackObjects.length;
+    report.ocrCandidateCount += pageResult.ocrCandidateCount || 0;
     report.findings.push(...pageResult.findings);
     report.pages.push({
       pageNumber,
       width: pageResult.viewport.width,
       height: pageResult.viewport.height,
       blackObjectCount: pageResult.blackObjects.length,
+      ocrCandidateCount: pageResult.ocrCandidateCount || 0,
       findingCount: pageResult.findings.length,
     });
   }
 
   if (runId !== inspectionRunId) {
+    await terminateOcrWorker(ocrWorker);
     return;
   }
   latestReport = report;
@@ -292,12 +353,14 @@ async function inspectPdf(file, runId = inspectionRunId) {
   await renderPreviews(pdf, report.findings);
 
   if (runId !== inspectionRunId) {
+    await terminateOcrWorker(ocrWorker);
     return;
   }
   setProgress("検査が完了しました。", 100);
   elements.inspectButton.disabled = false;
   elements.exportButton.disabled = false;
   elements.engineStatus.textContent = "PDFエンジン準備完了";
+  await terminateOcrWorker(ocrWorker);
 }
 
 async function inspectPage(page, pageNumber, settings) {
@@ -315,13 +378,510 @@ async function inspectPage(page, pageNumber, settings) {
   ].filter((object) => object.rect.width > 2 && object.rect.height > 2);
 
   const findings = buildFindings(pageNumber, blackObjects, textItems, viewport, settings.overlapThreshold);
+  let ocrCandidateCount = 0;
+
+  if (settings.ocrEnabled && settings.ocrWorker) {
+    const ocrResult = await inspectRasterOcrRedactions(page, pageNumber, viewport, blackObjects, settings);
+    ocrCandidateCount = ocrResult.candidateCount;
+    findings.push(...ocrResult.findings);
+  }
 
   return {
     viewport,
     textItems,
     blackObjects,
+    ocrCandidateCount,
     findings,
   };
+}
+
+function normalizeOcrLanguage(value) {
+  const normalized = String(value || "").trim().replace(/\s+/g, "");
+  return normalized || "eng";
+}
+
+function isOcrRuntimeAvailable() {
+  return Boolean(window.Tesseract && typeof window.Tesseract.createWorker === "function");
+}
+
+async function createOcrWorker(language) {
+  const tesseract = window.Tesseract;
+  let worker;
+
+  try {
+    worker = await tesseract.createWorker(language, 1, { logger: () => {} });
+  } catch (error) {
+    worker = tesseract.createWorker({ logger: () => {} });
+    if (typeof worker.load === "function") {
+      await worker.load();
+    }
+    if (typeof worker.loadLanguage === "function") {
+      await worker.loadLanguage(language);
+    }
+    if (typeof worker.initialize === "function") {
+      await worker.initialize(language);
+    }
+  }
+
+  if (worker && typeof worker.setParameters === "function") {
+    await worker.setParameters({
+      preserve_interword_spaces: "1",
+      tessedit_pageseg_mode: "6",
+    });
+  }
+
+  return worker;
+}
+
+async function terminateOcrWorker(worker) {
+  if (worker && typeof worker.terminate === "function") {
+    await worker.terminate();
+  }
+}
+
+async function inspectRasterOcrRedactions(page, pageNumber, viewport, blackObjects, settings) {
+  const renderViewport = page.getViewport({ scale: OCR_RENDER_SCALE });
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.floor(renderViewport.width));
+  canvas.height = Math.max(1, Math.floor(renderViewport.height));
+
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  await page.render({ canvasContext: context, viewport: renderViewport }).promise;
+
+  const imageData = context.getImageData(0, 0, canvas.width, canvas.height);
+  const candidates = buildOcrTargetCandidates(
+    extractRasterRedactionCandidates(imageData, OCR_RENDER_SCALE, settings),
+    blackObjects,
+    canvas.width,
+    canvas.height,
+    OCR_RENDER_SCALE
+  );
+  const findings = [];
+
+  for (let index = 0; index < candidates.length; index += 1) {
+    const candidate = candidates[index];
+    const crop = createOcrCropCanvas(canvas, candidate, settings);
+    let result;
+    try {
+      result = await settings.ocrWorker.recognize(crop.canvas);
+    } catch (error) {
+      console.warn("OCR failed for candidate", error);
+      continue;
+    }
+    const data = result && result.data ? result.data : result;
+    const text = normalizeRecognizedText(data && data.text);
+    const confidence = getOcrConfidence(data);
+
+    if (!isUsefulOcrText(text, confidence, settings.ocrSensitivity)) {
+      continue;
+    }
+
+    const textRects = getOcrTextRects(data, crop, OCR_RENDER_SCALE);
+    findings.push({
+      id: `p${pageNumber}-ocr${findings.length + 1}`,
+      pageNumber,
+      type: "画像OCR透け検知",
+      source: "ocr-raster",
+      objectRect: candidate.rect,
+      pdfRect: toPdfRect(candidate.rect, viewport),
+      textRects: textRects.length ? textRects : [candidate.rect],
+      overlapRatio: Math.max(0, Math.min(1, confidence / 100)),
+      ocrConfidence: confidence,
+      ocrTextureScore: candidate.textureScore,
+      text,
+      textItemCount: textRects.length || 1,
+    });
+  }
+
+  return {
+    candidateCount: candidates.length,
+    findings,
+  };
+}
+
+function extractRasterRedactionCandidates(imageData, renderScale, settings) {
+  const cellSize = 4;
+  const width = imageData.width;
+  const height = imageData.height;
+  const gridWidth = Math.ceil(width / cellSize);
+  const gridHeight = Math.ceil(height / cellSize);
+  const dark = new Uint8Array(gridWidth * gridHeight);
+  const visited = new Uint8Array(gridWidth * gridHeight);
+  const threshold = getRasterDarknessThreshold(settings);
+
+  for (let gy = 0; gy < gridHeight; gy += 1) {
+    for (let gx = 0; gx < gridWidth; gx += 1) {
+      const sample = sampleCellDarkness(imageData, gx * cellSize, gy * cellSize, cellSize, threshold);
+      if (sample.average <= threshold && sample.blackRatio >= 0.28) {
+        dark[gy * gridWidth + gx] = 1;
+      }
+    }
+  }
+
+  const candidates = [];
+  for (let gy = 0; gy < gridHeight; gy += 1) {
+    for (let gx = 0; gx < gridWidth; gx += 1) {
+      const start = gy * gridWidth + gx;
+      if (!dark[start] || visited[start]) {
+        continue;
+      }
+
+      const component = collectDarkComponent(dark, visited, gridWidth, gridHeight, gx, gy);
+      const candidate = componentToRasterCandidate(component, cellSize, width, height, renderScale, imageData, threshold);
+      if (candidate) {
+        candidates.push(candidate);
+      }
+    }
+  }
+
+  return mergeRasterCandidates(candidates)
+    .sort((first, second) => area(second.rect) - area(first.rect))
+    .slice(0, OCR_MAX_CANDIDATES_PER_PAGE);
+}
+
+function buildOcrTargetCandidates(rasterCandidates, blackObjects, imageWidth, imageHeight, renderScale) {
+  const objectCandidates = blackObjects
+    .map((object) => blackObjectToOcrCandidate(object, imageWidth, imageHeight, renderScale))
+    .filter(Boolean);
+
+  return mergeRasterCandidates([...rasterCandidates, ...objectCandidates])
+    .sort((first, second) => area(second.rect) - area(first.rect))
+    .slice(0, OCR_MAX_CANDIDATES_PER_PAGE);
+}
+
+function blackObjectToOcrCandidate(object, imageWidth, imageHeight, renderScale) {
+  const rect = normalizeRect(object.rect);
+  if (rect.width < 2 || rect.height < 2) {
+    return null;
+  }
+
+  const x = Math.max(0, Math.floor(rect.x * renderScale));
+  const y = Math.max(0, Math.floor(rect.y * renderScale));
+  const width = Math.min(imageWidth, Math.ceil((rect.x + rect.width) * renderScale)) - x;
+  const height = Math.min(imageHeight, Math.ceil((rect.y + rect.height) * renderScale)) - y;
+
+  if (width <= 1 || height <= 1) {
+    return null;
+  }
+
+  return {
+    rect,
+    canvasRect: { x, y, width, height },
+    fillRatio: 1,
+    textureScore: 1,
+  };
+}
+
+function sampleCellDarkness(imageData, x, y, size, threshold) {
+  const data = imageData.data;
+  let total = 0;
+  let count = 0;
+  let blackCount = 0;
+  const xLimit = Math.min(imageData.width, x + size);
+  const yLimit = Math.min(imageData.height, y + size);
+
+  for (let yy = y; yy < yLimit; yy += 2) {
+    for (let xx = x; xx < xLimit; xx += 2) {
+      const offset = (yy * imageData.width + xx) * 4;
+      const luminance = rgbToLuminance(data[offset], data[offset + 1], data[offset + 2]);
+      total += luminance;
+      if (luminance <= threshold) {
+        blackCount += 1;
+      }
+      count += 1;
+    }
+  }
+
+  return {
+    average: count ? total / count : 255,
+    blackRatio: count ? blackCount / count : 0,
+  };
+}
+
+function collectDarkComponent(dark, visited, gridWidth, gridHeight, startX, startY) {
+  const stack = [[startX, startY]];
+  let minX = startX;
+  let minY = startY;
+  let maxX = startX;
+  let maxY = startY;
+  let count = 0;
+
+  visited[startY * gridWidth + startX] = 1;
+
+  while (stack.length) {
+    const [x, y] = stack.pop();
+    count += 1;
+    minX = Math.min(minX, x);
+    minY = Math.min(minY, y);
+    maxX = Math.max(maxX, x);
+    maxY = Math.max(maxY, y);
+
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+      const nx = x + dx;
+      const ny = y + dy;
+      if (nx < 0 || ny < 0 || nx >= gridWidth || ny >= gridHeight) {
+        continue;
+      }
+      const offset = ny * gridWidth + nx;
+      if (!dark[offset] || visited[offset]) {
+        continue;
+      }
+      visited[offset] = 1;
+      stack.push([nx, ny]);
+    }
+  }
+
+  return { minX, minY, maxX, maxY, count };
+}
+
+function componentToRasterCandidate(component, cellSize, imageWidth, imageHeight, renderScale, imageData, threshold) {
+  const x = component.minX * cellSize;
+  const y = component.minY * cellSize;
+  const width = Math.min(imageWidth, (component.maxX + 1) * cellSize) - x;
+  const height = Math.min(imageHeight, (component.maxY + 1) * cellSize) - y;
+  const fillRatio = component.count / ((component.maxX - component.minX + 1) * (component.maxY - component.minY + 1));
+  const rect = normalizeRect({
+    x: x / renderScale,
+    y: y / renderScale,
+    width: width / renderScale,
+    height: height / renderScale,
+  });
+  const rectArea = area(rect);
+  const aspectRatio = rect.width / Math.max(rect.height, 1);
+
+  if (rect.width < 18 || rect.height < 7 || rectArea < 160 || fillRatio < 0.34) {
+    return null;
+  }
+  if (aspectRatio < 1.15 && rectArea < 1400) {
+    return null;
+  }
+
+  const stats = measureRasterRegionStats(imageData, { x, y, width, height }, threshold);
+  if (stats.textureScore < 0.02 || stats.blackRatio < 0.42 || stats.averageLuminance > threshold + 12) {
+    return null;
+  }
+
+  return {
+    rect,
+    canvasRect: { x, y, width, height },
+    fillRatio,
+    textureScore: stats.textureScore,
+    blackRatio: stats.blackRatio,
+    averageLuminance: stats.averageLuminance,
+  };
+}
+
+function measureRasterRegionStats(imageData, rect, threshold) {
+  const data = imageData.data;
+  const x1 = Math.max(0, Math.floor(rect.x));
+  const y1 = Math.max(0, Math.floor(rect.y));
+  const x2 = Math.min(imageData.width - 1, Math.ceil(rect.x + rect.width));
+  const y2 = Math.min(imageData.height - 1, Math.ceil(rect.y + rect.height));
+  let total = 0;
+  let totalSquares = 0;
+  let edges = 0;
+  let count = 0;
+  let blackCount = 0;
+
+  for (let y = y1; y < y2; y += 2) {
+    for (let x = x1; x < x2; x += 2) {
+      const offset = (y * imageData.width + x) * 4;
+      const luminance = rgbToLuminance(data[offset], data[offset + 1], data[offset + 2]);
+      total += luminance;
+      totalSquares += luminance * luminance;
+      if (luminance <= threshold) {
+        blackCount += 1;
+      }
+      count += 1;
+
+      if (x + 2 < x2) {
+        const right = ((y * imageData.width) + x + 2) * 4;
+        edges += Math.abs(luminance - rgbToLuminance(data[right], data[right + 1], data[right + 2]));
+      }
+      if (y + 2 < y2) {
+        const down = (((y + 2) * imageData.width) + x) * 4;
+        edges += Math.abs(luminance - rgbToLuminance(data[down], data[down + 1], data[down + 2]));
+      }
+    }
+  }
+
+  if (!count) {
+    return {
+      textureScore: 0,
+      blackRatio: 0,
+      averageLuminance: 255,
+    };
+  }
+
+  const mean = total / count;
+  const variance = Math.max(0, totalSquares / count - mean * mean);
+  const deviation = Math.sqrt(variance);
+  return {
+    textureScore: Math.min(1, deviation / 45 + edges / Math.max(count * 255 * 2, 1)),
+    blackRatio: blackCount / count,
+    averageLuminance: mean,
+  };
+}
+
+function mergeRasterCandidates(candidates) {
+  const merged = [];
+
+  for (const candidate of candidates) {
+    const existing = merged.find((item) => rectsAreNear(item.rect, candidate.rect, 3));
+    if (!existing) {
+      merged.push(candidate);
+      continue;
+    }
+
+    const rect = unionRects(existing.rect, candidate.rect);
+    existing.rect = normalizeRect(rect);
+    existing.canvasRect = {
+      x: Math.min(existing.canvasRect.x, candidate.canvasRect.x),
+      y: Math.min(existing.canvasRect.y, candidate.canvasRect.y),
+      width: Math.max(existing.canvasRect.x + existing.canvasRect.width, candidate.canvasRect.x + candidate.canvasRect.width) - Math.min(existing.canvasRect.x, candidate.canvasRect.x),
+      height: Math.max(existing.canvasRect.y + existing.canvasRect.height, candidate.canvasRect.y + candidate.canvasRect.height) - Math.min(existing.canvasRect.y, candidate.canvasRect.y),
+    };
+    existing.textureScore = Math.max(existing.textureScore, candidate.textureScore);
+    existing.fillRatio = Math.max(existing.fillRatio, candidate.fillRatio);
+  }
+
+  return merged;
+}
+
+function createOcrCropCanvas(sourceCanvas, candidate, settings) {
+  const sourceRect = {
+    x: Math.max(0, Math.floor(candidate.canvasRect.x)),
+    y: Math.max(0, Math.floor(candidate.canvasRect.y)),
+    width: Math.min(sourceCanvas.width, Math.ceil(candidate.canvasRect.x + candidate.canvasRect.width)) - Math.max(0, Math.floor(candidate.canvasRect.x)),
+    height: Math.min(sourceCanvas.height, Math.ceil(candidate.canvasRect.y + candidate.canvasRect.height)) - Math.max(0, Math.floor(candidate.canvasRect.y)),
+  };
+  const upscale = 2;
+  const canvas = document.createElement("canvas");
+  canvas.width = Math.max(1, Math.floor(sourceRect.width * upscale));
+  canvas.height = Math.max(1, Math.floor(sourceRect.height * upscale));
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  context.imageSmoothingEnabled = false;
+  context.drawImage(
+    sourceCanvas,
+    sourceRect.x,
+    sourceRect.y,
+    sourceRect.width,
+    sourceRect.height,
+    0,
+    0,
+    canvas.width,
+    canvas.height
+  );
+  preprocessOcrCrop(context, canvas.width, canvas.height, settings.ocrSensitivity);
+  return { canvas, sourceRect, targetRect: candidate.rect, upscale };
+}
+
+function preprocessOcrCrop(context, width, height, sensitivity) {
+  const imageData = context.getImageData(0, 0, width, height);
+  const data = imageData.data;
+  let total = 0;
+  let totalSquares = 0;
+  const count = width * height;
+
+  for (let offset = 0; offset < data.length; offset += 4) {
+    const luminance = rgbToLuminance(data[offset], data[offset + 1], data[offset + 2]);
+    total += luminance;
+    totalSquares += luminance * luminance;
+  }
+
+  const mean = total / Math.max(count, 1);
+  const variance = Math.max(0, totalSquares / Math.max(count, 1) - mean * mean);
+  const deviation = Math.sqrt(variance);
+  const contrastMargin = Math.max(3, Math.min(18, deviation * 0.45 + (95 - sensitivity) * 0.09));
+
+  for (let offset = 0; offset < data.length; offset += 4) {
+    const luminance = rgbToLuminance(data[offset], data[offset + 1], data[offset + 2]);
+    const value = luminance < mean - contrastMargin ? 0 : 255;
+    data[offset] = value;
+    data[offset + 1] = value;
+    data[offset + 2] = value;
+    data[offset + 3] = 255;
+  }
+
+  context.putImageData(imageData, 0, 0);
+}
+
+function getOcrTextRects(data, crop, renderScale) {
+  const words = data && Array.isArray(data.words) ? data.words : [];
+  const lines = data && Array.isArray(data.lines) ? data.lines : [];
+  const items = words.length ? words : lines;
+  const rects = [];
+
+  for (const item of items) {
+    const text = normalizeRecognizedText(item.text);
+    const bbox = item.bbox || item;
+    if (!text || !Number.isFinite(bbox.x0) || !Number.isFinite(bbox.y0) || !Number.isFinite(bbox.x1) || !Number.isFinite(bbox.y1)) {
+      continue;
+    }
+    const rect = normalizeRect({
+      x: (crop.sourceRect.x + bbox.x0 / crop.upscale) / renderScale,
+      y: (crop.sourceRect.y + bbox.y0 / crop.upscale) / renderScale,
+      width: Math.max(1, (bbox.x1 - bbox.x0) / crop.upscale / renderScale),
+      height: Math.max(1, (bbox.y1 - bbox.y0) / crop.upscale / renderScale),
+    });
+    const clipped = intersectRects(rect, crop.targetRect);
+    if (clipped) {
+      rects.push(normalizeRect(clipped));
+    }
+  }
+
+  return rects;
+}
+
+function normalizeRecognizedText(text) {
+  return String(text || "").replace(/\s+/g, " ").trim();
+}
+
+function getOcrConfidence(data) {
+  if (data && Number.isFinite(data.confidence)) {
+    return data.confidence;
+  }
+  const words = data && Array.isArray(data.words) ? data.words : [];
+  const confidences = words.map((word) => word.confidence).filter(Number.isFinite);
+  if (!confidences.length) {
+    return 0;
+  }
+  return confidences.reduce((sum, value) => sum + value, 0) / confidences.length;
+}
+
+function isUsefulOcrText(text, confidence, sensitivity) {
+  const compact = text.replace(/[^\p{L}\p{N}]/gu, "");
+  const confidenceThreshold = Math.max(8, OCR_MIN_CONFIDENCE - Math.max(0, sensitivity - 65) * 0.25);
+  return compact.length >= OCR_MIN_TEXT_LENGTH && confidence >= confidenceThreshold;
+}
+
+function getRasterDarknessThreshold(settings) {
+  const darkness = Number(settings.darknessThreshold);
+  const sensitivity = Number(settings.ocrSensitivity);
+  const base = Number.isFinite(darkness) ? darkness : 55;
+  const boost = Number.isFinite(sensitivity) ? sensitivity * 0.42 : 27;
+  return Math.max(55, Math.min(115, base + boost));
+}
+
+function rgbToLuminance(red, green, blue) {
+  return 0.2126 * red + 0.7152 * green + 0.0722 * blue;
+}
+
+function rectsAreNear(first, second, margin) {
+  return !(
+    first.x + first.width + margin < second.x ||
+    second.x + second.width + margin < first.x ||
+    first.y + first.height + margin < second.y ||
+    second.y + second.height + margin < first.y
+  );
+}
+
+function unionRects(first, second) {
+  const x1 = Math.min(first.x, second.x);
+  const y1 = Math.min(first.y, second.y);
+  const x2 = Math.max(first.x + first.width, second.x + second.width);
+  const y2 = Math.max(first.y + first.height, second.y + second.height);
+  return { x: x1, y: y1, width: x2 - x1, height: y2 - y1 };
 }
 
 function extractTextItems(textContent, viewport) {
@@ -719,6 +1279,10 @@ function renderReport(report) {
       "設定された条件では、黒塗り候補の下に残った抽出可能テキストは見つかりませんでした。";
   }
 
+  if (report.ocr && report.ocr.enabled && report.ocr.status !== "enabled") {
+    elements.resultMessage.textContent += ` OCR画像解析は実行できませんでした: ${report.ocr.error || "OCRエンジンを利用できません。"}`;
+  }
+
   if (report.findings.length === 0) {
     elements.findingsBody.innerHTML =
       '<tr><td colspan="5" class="empty-cell">警告はありません。</td></tr>';
@@ -728,10 +1292,13 @@ function renderReport(report) {
   elements.findingsBody.innerHTML = report.findings
     .map((finding) => {
       const [x1, y1, x2, y2] = finding.pdfRect;
+      const score = finding.source === "ocr-raster"
+        ? `OCR ${Math.round(finding.ocrConfidence || finding.overlapRatio * 100)}%`
+        : `${Math.round(finding.overlapRatio * 100)}%`;
       return `<tr>
         <td>${finding.pageNumber}</td>
         <td>x:${round(x1, 1)} y:${round(y1, 1)} w:${round(x2 - x1, 1)} h:${round(y2 - y1, 1)} pt</td>
-        <td>${Math.round(finding.overlapRatio * 100)}%</td>
+        <td>${score}</td>
         <td class="text-excerpt">${escapeHtml(finding.text)}</td>
         <td><span class="tag">${finding.type}</span></td>
       </tr>`;
@@ -801,7 +1368,8 @@ async function renderCurrentPreviewPage() {
   }
 
   for (const finding of pageFindings) {
-    overlay.appendChild(createHighlight(scaleRect(finding.objectRect, viewport.scale), "highlight-redaction"));
+    const objectClass = finding.source === "ocr-raster" ? "highlight-ocr" : "highlight-redaction";
+    overlay.appendChild(createHighlight(scaleRect(finding.objectRect, viewport.scale), objectClass));
     for (const textRect of finding.textRects) {
       overlay.appendChild(createHighlight(scaleRect(textRect, viewport.scale), "highlight-text"));
     }
